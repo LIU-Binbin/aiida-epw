@@ -364,7 +364,15 @@ class EpwBaseWorkChain(ProtocolMixin, BaseRestartWorkChain):
 
             parameters["INPUTEPW"]["nbndsub"] = w90_params["num_wann"]
 
-        if "parent_folder_epw" in self.inputs:
+        # With `EPBREAD` the parent only provides the Bloch e-ph matrices (`.epb`):
+        # the Wannier settings come from this calculation and its own chk.
+        from aiida_epw.common.types import RestartType
+
+        reads_epb = (
+            "restart_type" in self.inputs
+            and self.inputs.restart_type.get_member() is RestartType.EPBREAD
+        )
+        if "parent_folder_epw" in self.inputs and not reads_epb:
             epw_params = (
                 self.inputs.parent_folder_epw.creator.inputs.parameters.get_dict()
             )
@@ -519,6 +527,7 @@ class EpwBaseWorkChain(ProtocolMixin, BaseRestartWorkChain):
         )
         next_restart_type = {
             "NONE": "EPWREAD",
+            "EPBREAD": "EPWREAD",
             "EPHWRITE": "EPHREAD",
             "EPHWRITE_RESTART": "EPHREAD",
         }.get(getattr(restart_type, "name", None))

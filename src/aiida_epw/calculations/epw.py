@@ -468,6 +468,7 @@ class EpwCalculation(NamelistsCalculation):
             RestartType.EPHWRITE_RESTART,
             RestartType.EPHREAD_RESTART,
             RestartType.EPWREAD,
+            RestartType.EPBREAD,
         )
         uses_parent = restart_type in parent_restart_types
         has_parent = "parent_folder_epw" in inputs
@@ -482,6 +483,110 @@ class EpwCalculation(NamelistsCalculation):
                 "`restart_type` must be set to a mode that reads an EPW parent "
                 "when `parent_folder_epw` is provided."
             )
+
+        if restart_type is RestartType.EPBREAD:
+            cls.validate_epb_source(inputs)
+
+    @classmethod
+    def get_number_of_pools(cls, inputs):
+        """Return the number of k pools, i.e. of `.epb` files, of an EPW run.
+
+        :param inputs: the inputs of an `EpwCalculation`, as a mapping or the
+            ``inputs`` of a calculation node.
+        """
+        if "parallelization" in inputs:
+            parallelization = inputs["parallelization"].get_dict()
+            if "npool" in parallelization:
+                return int(parallelization["npool"])
+
+        settings = (
+            _uppercase_dict(inputs["settings"].get_dict(), dict_name="settings")
+            if "settings" in inputs
+            else {}
+        )
+        tokens = [
+            token
+            for param in settings.get("CMDLINE", [])
+            for token in str(param).split()
+        ]
+        flags = {
+            f"-{alias}"
+            for alias in (*cls._PARALLELIZATION_FLAG_ALIASES["npool"], "npool")
+        }
+        for flag, value in zip(tokens, tokens[1:]):
+            if flag in flags:
+                return int(value)
+        return 1
+
+    @classmethod
+    def validate_epb_source(cls, inputs):
+        """Check that the `.epb` files of ``parent_folder_epw`` fit this calculation.
+
+        The checks run only if the parent folder was created by an
+        `EpwCalculation`. The `.epb` files hold the Bloch e-ph matrices of every
+        band of the NSCF wave functions on the coarse grids, one file per k pool,
+        so the source must have written them and share the coarse grids, the k
+        pools and, when both calculations have them, the NSCF and `ph.x` parents.
+        The Wannier gauge, `use_ws` and the long-range terms may differ.
+        """
+        from aiida_epw.common.types import RestartType
+
+        source = inputs["parent_folder_epw"].creator
+        try:
+            is_epw = source is not None and issubclass(source.process_class, cls)
+        except (AttributeError, ValueError, TypeError):
+            is_epw = False
+        if not is_epw:
+            return
+
+        source_inputepw = cls.normalize_parameters(
+            source.inputs.parameters.get_dict()
+        ).get("INPUTEPW", {})
+        source_restart_type = (
+            source.inputs.restart_type.get_member()
+            if "restart_type" in source.inputs
+            else None
+        )
+        if not (
+            source_inputepw.get("epbwrite", False)
+            or source_restart_type is RestartType.NONE
+        ):
+            raise exceptions.InputValidationError(
+                f"`parent_folder_epw`: EpwCalculation<{source.pk}> did not write "
+                "`.epb` files (`epbwrite`)."
+            )
+
+        for name in ("kpoints", "qpoints"):
+            try:
+                mesh = inputs[name].get_kpoints_mesh()[0]
+                source_mesh = source.inputs[name].get_kpoints_mesh()[0]
+            except (AttributeError, KeyError):
+                continue
+            if list(mesh) != list(source_mesh):
+                raise exceptions.InputValidationError(
+                    f"`{name}` mesh {list(mesh)} differs from the mesh "
+                    f"{list(source_mesh)} of the `.epb` source "
+                    f"EpwCalculation<{source.pk}>."
+                )
+
+        npool, source_npool = (
+            cls.get_number_of_pools(inputs),
+            cls.get_number_of_pools(source.inputs),
+        )
+        if npool != source_npool:
+            raise exceptions.InputValidationError(
+                f"The `.epb` source EpwCalculation<{source.pk}> ran with "
+                f"{source_npool} k pools, this calculation with {npool}: EPW reads "
+                "one `.epb` file per pool."
+            )
+
+        for name in ("parent_folder_nscf", "parent_folder_ph"):
+            if name in inputs and name in source.inputs:
+                if inputs[name].uuid != source.inputs[name].uuid:
+                    raise exceptions.InputValidationError(
+                        f"`{name}` differs from the one of the `.epb` source "
+                        f"EpwCalculation<{source.pk}>."
+                    )
 
     @staticmethod
     def has_manual_projections(inputepw):
@@ -839,6 +944,20 @@ class EpwCalculation(NamelistsCalculation):
                     }
                 )
                 inputepw_parameters.setdefault("restart", False)
+            elif restart_type is RestartType.EPBREAD:
+                # Redo the Bloch -> Wannier step from the Bloch e-ph matrices
+                # (`.epb`) of the parent instead of recomputing them with DFPT.
+                inputepw_parameters.update(
+                    {
+                        "epwread": False,
+                        "epwwrite": True,
+                        "restart": False,
+                        "ep_coupling": True,
+                        "elph": True,
+                        "epbwrite": False,
+                        "epbread": True,
+                    }
+                )
 
         inputepw_parameters["outdir"] = self._OUTPUT_SUBFOLDER
         inputepw_parameters["dvscf_dir"] = self._FOLDER_SAVE
@@ -934,6 +1053,33 @@ class EpwCalculation(NamelistsCalculation):
             return Path(parent_folder.target_basepath)
 
         return Path(parent_folder.get_remote_path())
+
+    def get_restart_type(self):
+        """Return the `RestartType` member of the calculation, or ``None``."""
+        if "restart_type" not in self.inputs:
+            return None
+        return self.inputs.restart_type.get_member()
+
+    def stage_epb_parent(self, remote_symlink_list):
+        """Link the `.epb` files of ``parent_folder_epw``, one per k pool.
+
+        Nothing else is taken from the parent: the calculation writes its own
+        Wannier-space files (`epwwrite`) from the `.epb` files and the Wannier
+        gauge of its own ``parent_folder_chk``. The links go to ``out/``, which
+        the NSCF parent provides, so no local ``out/`` folder is created here.
+        """
+        parent_folder_epw = self.inputs.parent_folder_epw
+        epw_path = self.get_parent_folder_path(parent_folder_epw)
+
+        for pool in range(1, self.get_number_of_pools(self.inputs) + 1):
+            filename = Path(self._OUTPUT_SUBFOLDER, f"{self._PREFIX}.epb{pool}")
+            remote_symlink_list.append(
+                (
+                    parent_folder_epw.computer.uuid,
+                    Path(epw_path, filename).as_posix(),
+                    filename.as_posix(),
+                )
+            )
 
     def stage_nscf_parent(self, remote_copy_list):
         """Stage the NSCF output directory into the EPW working directory."""
@@ -1033,6 +1179,12 @@ class EpwCalculation(NamelistsCalculation):
     def stage_epw_parent(self, folder, parameters, remote_list, remote_symlink_list):
         """Stage restart files from a previous EPW calculation."""
         if "parent_folder_epw" not in self.inputs:
+            return
+
+        from aiida_epw.common.types import RestartType
+
+        if self.get_restart_type() is RestartType.EPBREAD:
+            self.stage_epb_parent(remote_symlink_list)
             return
 
         folder.get_subfolder(self._OUTPUT_SUBFOLDER, create=True)

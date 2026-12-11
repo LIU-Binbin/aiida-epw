@@ -10,3 +10,4 @@ class RestartType(enum.Enum):
     EPHWRITE_RESTART = "ephwrite_restart"
     EPHREAD_RESTART = "ephread_restart"
     EPWREAD = "epwread"
+    EPBREAD = "epbread"
