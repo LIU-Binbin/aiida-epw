@@ -36,6 +36,71 @@ def _lowercase_dict(dictionary, dict_name):
     return _case_transform_dict(dictionary, dict_name, "_lowercase_dict", str.lower)
 
 
+_PARENT_FOLDER_EPW_COPY_LIST = "PARENT_FOLDER_EPW_COPY_LIST"
+_PARENT_FOLDER_EPW_SYMLINK_LIST = "PARENT_FOLDER_EPW_SYMLINK_LIST"
+
+
+def _validate_parent_folder_epw_staging_list(value, setting_name):
+    """Return the normalized relative paths of a ``parent_folder_epw`` staging list."""
+    if not isinstance(value, (list, tuple)) or not all(
+        isinstance(filename, str) for filename in value
+    ):
+        raise exceptions.InputValidationError(
+            f"`settings.{setting_name}` must be a list of relative file paths."
+        )
+
+    normalized = []
+    for filename in value:
+        path = Path(filename)
+        if (
+            not filename
+            or path.is_absolute()
+            or path == Path(".")
+            or ".." in path.parts
+        ):
+            raise exceptions.InputValidationError(
+                f"`settings.{setting_name}` contains an unsafe path: {filename!r}"
+            )
+        normalized.append(path.as_posix())
+
+    if len(normalized) != len(set(normalized)):
+        raise exceptions.InputValidationError(
+            f"`settings.{setting_name}` cannot contain duplicate paths."
+        )
+    return normalized
+
+
+def pop_parent_folder_epw_staging(settings):
+    """Pop and validate the explicit ``parent_folder_epw`` staging lists.
+
+    :param settings: settings dictionary with upper-case keys; the two keys
+        ``PARENT_FOLDER_EPW_COPY_LIST`` and ``PARENT_FOLDER_EPW_SYMLINK_LIST`` are
+        removed from it.
+    :return: ``None`` if neither key is present, otherwise the tuple
+        ``(copy_files, symlink_files)`` of relative paths in the parent folder.
+    """
+    if (
+        _PARENT_FOLDER_EPW_COPY_LIST not in settings
+        and _PARENT_FOLDER_EPW_SYMLINK_LIST not in settings
+    ):
+        return None
+
+    copy_files = _validate_parent_folder_epw_staging_list(
+        settings.pop(_PARENT_FOLDER_EPW_COPY_LIST, []), _PARENT_FOLDER_EPW_COPY_LIST
+    )
+    symlink_files = _validate_parent_folder_epw_staging_list(
+        settings.pop(_PARENT_FOLDER_EPW_SYMLINK_LIST, []),
+        _PARENT_FOLDER_EPW_SYMLINK_LIST,
+    )
+    overlap = set(copy_files) & set(symlink_files)
+    if overlap:
+        raise exceptions.InputValidationError(
+            "The `settings` parent-folder EPW copy and symlink lists overlap: "
+            + ", ".join(sorted(overlap))
+        )
+    return copy_files, symlink_files
+
+
 def serialize_restart_type(value):
     """Serialize a restart mode to the ``RestartType`` AiiDA enum input."""
     from aiida.orm import EnumData
@@ -436,8 +501,24 @@ class EpwCalculation(NamelistsCalculation):
 
         try:
             cls.validate_parameters_inputs(parameters, value)
+            cls.validate_parent_folder_epw_staging(value)
         except exceptions.InputValidationError as exception:
             return str(exception)
+
+    @staticmethod
+    def validate_parent_folder_epw_staging(inputs):
+        """Validate the explicit ``parent_folder_epw`` staging lists in ``settings``."""
+        if "settings" not in inputs:
+            return
+
+        settings = _uppercase_dict(inputs["settings"].get_dict(), dict_name="settings")
+        staging = pop_parent_folder_epw_staging(settings)
+        if staging is not None and "parent_folder_epw" not in inputs:
+            raise exceptions.InputValidationError(
+                f"`settings.{_PARENT_FOLDER_EPW_COPY_LIST}` and "
+                f"`settings.{_PARENT_FOLDER_EPW_SYMLINK_LIST}` require "
+                "`parent_folder_epw`."
+            )
 
     @classmethod
     def validate_restart_inputs(cls, parameters, inputs):
@@ -1116,6 +1197,34 @@ class EpwCalculation(NamelistsCalculation):
                 )
             )
 
+    def stage_epw_parent_explicit(
+        self, copy_files, symlink_files, remote_copy_list, remote_symlink_list
+    ):
+        """Stage exactly the requested files of the parent EPW folder.
+
+        Used instead of :meth:`stage_epw_parent` when the ``settings`` contain
+        ``PARENT_FOLDER_EPW_COPY_LIST`` and/or ``PARENT_FOLDER_EPW_SYMLINK_LIST``:
+        nothing else is copied or linked from ``parent_folder_epw``, whatever the
+        restart flags. This lets a calculation that only reads the coarse Wannier
+        data (e.g. a band or transport interpolation) link a few files instead of
+        copying the complete parent ``out/`` and ``save/`` folders.
+        """
+        parent_folder_epw = self.inputs.parent_folder_epw
+        epw_path = self.get_parent_folder_path(parent_folder_epw)
+
+        for target_list, filenames in (
+            (remote_copy_list, copy_files),
+            (remote_symlink_list, symlink_files),
+        ):
+            for filename in filenames:
+                target_list.append(
+                    (
+                        parent_folder_epw.computer.uuid,
+                        Path(epw_path, filename).as_posix(),
+                        filename,
+                    )
+                )
+
     def stage_quadrupole(self, local_copy_list, remote_list):
         """Stage quadrupole file/directory if provided as inputs."""
         if "quadrupole_file" in self.inputs:
@@ -1155,7 +1264,14 @@ class EpwCalculation(NamelistsCalculation):
         self.stage_nscf_parent(remote_copy_list)
         self.stage_chk_parent(remote_list)
         self.stage_ph_parent(folder, settings, remote_list)
-        self.stage_epw_parent(folder, parameters, remote_list, remote_symlink_list)
+
+        explicit_epw_staging = pop_parent_folder_epw_staging(settings)
+        if explicit_epw_staging is not None and "parent_folder_epw" in self.inputs:
+            self.stage_epw_parent_explicit(
+                *explicit_epw_staging, remote_copy_list, remote_symlink_list
+            )
+        else:
+            self.stage_epw_parent(folder, parameters, remote_list, remote_symlink_list)
 
     def _add_parallelization_flags_to_cmdline_params(self, cmdline_params):
         """Return cmdline parameters with validated parallelization flags appended."""
