@@ -1281,6 +1281,18 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
 
         inputs.restart_type = RestartType.EPWREAD
 
+        # The bands interpolation only reads the coarse Wannier data: link these
+        # files instead of copying the parent `save/` folder.
+        from aiida_epw.tools.staging import add_read_only_parent_epw_staging
+
+        inputs.settings = orm.Dict(
+            add_read_only_parent_epw_staging(
+                inputs.settings.get_dict() if "settings" in inputs else {},
+                inputs.parameters.get_dict().get("INPUTEPW", {}),
+                inputs.parent_folder_epw,
+            )
+        )
+
         workchain_node = self.submit(EpwBaseWorkChain, **inputs)
         self.report(
             f"launching EpwBaseWorkChain<{workchain_node.pk}> in bands interpolation mode"
