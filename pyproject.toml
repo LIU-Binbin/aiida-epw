@@ -33,9 +33,11 @@ Source = "https://github.com/aiidaplugins/aiida-epw"
 
 [project.entry-points.'aiida.calculations']
 'epw.epw' = 'aiida_epw.calculations.epw:EpwCalculation'
+'epw.mrwf' = 'aiida_epw.calculations.mrwf:MrwfCalculation'
 
 [project.entry-points.'aiida.parsers']
 'epw.epw' = 'aiida_epw.parsers.epw:EpwParser'
+'epw.mrwf' = 'aiida_epw.parsers.mrwf:MrwfParser'
 
 [project.entry-points.'aiida.data']
 'epw.a2f' = 'aiida_epw.data.a2f:A2fData'

@@ -230,6 +230,36 @@ class EpwCalculation(NamelistsCalculation):
             help="the folder of a completed wannier90 `Wannier90Calculation`",
         )
         spec.input(
+            "parent_folder_mrwf",
+            required=False,
+            valid_type=orm.RemoteData,
+            help=(
+                "MRWF subgroup folder of a `MrwfCalculation` with the rectangular "
+                "gauge `aiida_split.amn` of the selected subspace. Requires "
+                "`parent_folder_mrwf_source` and `parent_folder_chk`."
+            ),
+        )
+        spec.input(
+            "parent_folder_mrwf_source",
+            required=False,
+            valid_type=orm.RemoteData,
+            help=(
+                "Folder of the Wannier90 calculation that the MRWF split started "
+                "from; its `aiida.mmn` (raw Bloch basis) is staged as "
+                "`aiida.mrwf_source.mmn`."
+            ),
+        )
+        spec.input(
+            "mrwf_exclude_bands",
+            required=False,
+            valid_type=orm.List,
+            help=(
+                "Leading band indices 1..N left out of the selected MRWF subspace; "
+                "written to `bands_skipped` and passed to the chk -> ukk converter "
+                "as `--nbndskip N`."
+            ),
+        )
+        spec.input(
             "parent_folder_ph",
             required=False,
             valid_type=(orm.RemoteData, orm.RemoteStashFolderData),
@@ -530,6 +560,33 @@ class EpwCalculation(NamelistsCalculation):
                 )
 
         cls.validate_eliashberg_inputs(inputepw, inputs)
+        cls.validate_mrwf_inputs(inputs)
+
+    @staticmethod
+    def validate_mrwf_inputs(inputs):
+        """Validate the inputs that select an MRWF subspace."""
+        has_folder = "parent_folder_mrwf" in inputs
+        if has_folder != ("parent_folder_mrwf_source" in inputs):
+            raise exceptions.InputValidationError(
+                "`parent_folder_mrwf` and `parent_folder_mrwf_source` must be "
+                "provided together."
+            )
+        if has_folder and "parent_folder_chk" not in inputs:
+            raise exceptions.InputValidationError(
+                "`parent_folder_mrwf` requires the `parent_folder_chk` of the "
+                "subspace's Wannier90 calculation."
+            )
+        if "mrwf_exclude_bands" in inputs:
+            if not has_folder:
+                raise exceptions.InputValidationError(
+                    "`mrwf_exclude_bands` requires `parent_folder_mrwf`."
+                )
+            excluded = inputs["mrwf_exclude_bands"].get_list()
+            if excluded != list(range(1, len(excluded) + 1)):
+                raise exceptions.InputValidationError(
+                    "`mrwf_exclude_bands` must be the leading range 1..N, got "
+                    f"{excluded}."
+                )
 
     @staticmethod
     def validate_eliashberg_inputs(inputepw, inputs):
@@ -980,6 +1037,25 @@ class EpwCalculation(NamelistsCalculation):
                 f"{self._PREFIX}.wannier90.mmn",
             )
         )
+
+        if "parent_folder_mrwf" in self.inputs:
+            # The chk -> ukk converter combines the rectangular MRWF gauge with
+            # the overlap matrices of the original (raw Bloch basis) Wannier90 run.
+            for parent_folder, filename, target in (
+                (self.inputs.parent_folder_mrwf, "aiida_split.amn", "aiida_split.amn"),
+                (
+                    self.inputs.parent_folder_mrwf_source,
+                    f"{self._PREFIX}.mmn",
+                    f"{self._PREFIX}.mrwf_source.mmn",
+                ),
+            ):
+                remote_list.append(
+                    (
+                        parent_folder.computer.uuid,
+                        Path(parent_folder.get_remote_path(), filename).as_posix(),
+                        target,
+                    )
+                )
 
     def stage_ph_parent(self, folder, settings, remote_list):
         """Stage `ph.x` data needed by EPW into the local `save` directory."""

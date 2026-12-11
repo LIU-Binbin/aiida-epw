@@ -79,6 +79,12 @@ def validate_inputs(  # pylint: disable=unused-argument,inconsistent-return-stat
     except exceptions.InputValidationError as exception:
         return str(exception)
 
+    if "parent_folder_mrwf" in inputs and "w90_chk_to_ukk_script" not in inputs:
+        return (
+            "`parent_folder_mrwf` requires `w90_chk_to_ukk_script`: the MRWF gauge "
+            "is applied when the chk is converted to the ukk."
+        )
+
     return None
 
 
@@ -340,6 +346,18 @@ class EpwBaseWorkChain(ProtocolMixin, BaseRestartWorkChain):
         ):
             prepend_text = metadata["options"].get("prepend_text", "")
             prepend_text += f"\n{self.inputs.w90_chk_to_ukk_script.get_remote_path()} {EpwCalculation._PREFIX}.chk {EpwCalculation._OUTPUT_SUBFOLDER}{EpwCalculation._PREFIX}.xml {EpwCalculation._PREFIX}.ukk {EpwCalculation._PREFIX}.wannier90.mmn {EpwCalculation._PREFIX}.mmn"
+            if "parent_folder_mrwf" in self.inputs:
+                # Build the ukk of the MRWF subspace from its rectangular gauge.
+                excluded = (
+                    self.inputs.mrwf_exclude_bands.get_list()
+                    if "mrwf_exclude_bands" in self.inputs
+                    else []
+                )
+                prepend_text += (
+                    " --mrwf-split-amn aiida_split.amn"
+                    f" --mrwf-source-mmn {EpwCalculation._PREFIX}.mrwf_source.mmn"
+                    f" --nbndskip {len(excluded)}"
+                )
 
             metadata["options"]["prepend_text"] = prepend_text
 
@@ -375,6 +393,15 @@ class EpwBaseWorkChain(ProtocolMixin, BaseRestartWorkChain):
             if "bands_skipped" in epw_params["INPUTEPW"]:
                 parameters["INPUTEPW"]["bands_skipped"] = epw_params["INPUTEPW"].get(
                     "bands_skipped"
+                )
+
+        if "mrwf_exclude_bands" in self.inputs:
+            # The Wannier90 run of an MRWF subspace excludes no band, but EPW has
+            # to skip the bands below the subspace.
+            excluded = self.inputs.mrwf_exclude_bands.get_list()
+            if excluded:
+                parameters["INPUTEPW"]["bands_skipped"] = (
+                    f"exclude_bands = {excluded[0]}:{excluded[-1]}"
                 )
 
         self.ctx.inputs.parameters = orm.Dict(parameters)
