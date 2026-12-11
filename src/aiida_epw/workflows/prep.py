@@ -1041,25 +1041,40 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
             return self.exit_codes.ERROR_SUB_PROCESS_FAILED_PHONON
 
     def _get_phonon_remote_folder(self, ph_bands_workchain):
-        """Extract remote_folder from PhononBandsWorkChain by searching descendants.
+        """Extract the `ph.x` remote_folder from a PhononBandsWorkChain.
 
         The PhononBandsWorkChain doesn't directly output a remote_folder. Instead, we need
-        to traverse the call stack to find the PhBaseWorkChain which contains the remote_folder.
+        to traverse the call stack to find the PhBaseWorkChain whose remote_folder was
+        created by a PhCalculation.
 
-        Structure: PhononBandsWorkChain -> DynamicalMatrixWorkChain -> PhWorkChain -> PhBaseWorkChain
+        Structure: PhononBandsWorkChain -> DynamicalMatrixWorkChain -> PhWorkChain ->
+        PhBaseWorkChain -> PhCalculation
+
+        The same PhononBandsWorkChain also calls a PhInterpolateWorkChain ->
+        (Q2rBaseWorkChain, MatdynBaseWorkChain) branch whose ``remote_folder``
+        outputs (created by Q2rCalculation / MatdynCalculation) contain neither the
+        ``_ph0/<prefix>.phsave``, ``dvscf`` nor ``dyn`` files that EPW needs, and
+        the order of the called processes is not guaranteed. Only a
+        ``remote_folder`` created by a ``PhCalculation`` is therefore accepted.
         """
+        ph_process_type = "aiida.calculations:quantumespresso.ph"
+
         self.report(
-            f"Searching for remote_folder in PhononBandsWorkChain<{ph_bands_workchain.pk}>"
+            "Searching for the PhCalculation remote_folder in "
+            f"PhononBandsWorkChain<{ph_bands_workchain.pk}>"
         )
 
         def find_remote_folder_recursive(node, depth=0):
-            """Recursively search for remote_folder in node and its descendants."""
+            """Recursively search for a remote_folder created by a PhCalculation."""
             indent = "  " * depth
             self.report(f"{indent}Checking {node.process_label}<{node.pk}>...")
 
-            # Check if this node has remote_folder output
+            # Check if this node has a remote_folder output created by ph.x
             for link in node.base.links.get_outgoing():
-                if link.link_label == "remote_folder":
+                if link.link_label != "remote_folder":
+                    continue
+                creator = link.node.creator
+                if creator is not None and creator.process_type == ph_process_type:
                     self.report(f"{indent}  -> Found remote_folder (pk={link.node.pk})")
                     return link.node
 
@@ -1232,6 +1247,18 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
         # Restart flow: w90 reference saved by run_epw from provenance
         if "parent_w90_workchain" in self.ctx:
             return self.ctx.parent_w90_workchain
+        # Restart flow: walk up from the calculation that wrote the chk
+        if "parent_folder_chk" in self.inputs:
+            node = self.inputs.parent_folder_chk.creator
+            for _ in range(5):
+                if node is None:
+                    break
+                if node.process_label in (
+                    "Wannier90BandsWorkChain",
+                    "Wannier90OptimizeWorkChain",
+                ):
+                    return node
+                node = node.caller
         # Last resort: navigate from parent_folder_ph provenance
         if "parent_folder_ph" in self.inputs:
             ph_calc = self.inputs.parent_folder_ph.creator

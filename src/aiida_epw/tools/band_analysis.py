@@ -597,6 +597,19 @@ def _get_epw_coarse_bands(epw_prep_node):
     return None
 
 
+def _get_prep_reference_bands(epw_prep_node):
+    """Return the reference DFT bands given to the prep work chain, if any.
+
+    A prep work chain that reuses NSCF/chk parent folders runs no Wannier90
+    work chain, but its ``w90_bands.optimize_reference_bands`` input, with the
+    occupations, is still available.
+    """
+    try:
+        return epw_prep_node.inputs.w90_bands.optimize_reference_bands
+    except (AttributeError, KeyError):
+        return None
+
+
 def extract_band_edges_from_epw_prep(epw_prep_node):
     """Extract VBM/CBM from an EpwPrepWorkChain node.
 
@@ -607,7 +620,9 @@ def extract_band_edges_from_epw_prep(epw_prep_node):
                └─ .outputs.nscf.output_parameters  → number_of_electrons
                └─ .outputs.nscf.output_band         → BandsData (nk, nb)
 
-    If occupations are unavailable or incomplete, it falls back to the
+    If Wannier90 did not run (NSCF/chk parent folders were given), the
+    occupations of the reference DFT bands given to the prep work chain are
+    used. If occupations are unavailable or incomplete, it falls back to the
     electron-count method. As a last resort it uses the largest-gap heuristic
     on EPW coarse-grid bands.
 
@@ -660,6 +675,17 @@ def extract_band_edges_from_epw_prep(epw_prep_node):
             "under EpwPrepWorkChain <%s>",
             epw_prep_node.pk,
         )
+
+    # ── Reference DFT bands of the prep inputs (no Wannier90 run) ──
+    reference_bands = _get_prep_reference_bands(epw_prep_node)
+    if reference_bands is not None:
+        result = detect_band_edges_from_occupations(reference_bands)
+        if result is not None:
+            result["method"] = "occupation_from_prep_reference_bands"
+            if result.get("cbm") is not None:
+                return result
+            if partial_occupation_result is None:
+                partial_occupation_result = result
 
     if partial_occupation_result is not None:
         return partial_occupation_result
