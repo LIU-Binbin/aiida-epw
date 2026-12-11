@@ -7,6 +7,7 @@ from aiida_quantumespresso.workflows.protocols.utils import ProtocolMixin
 
 from aiida_epw.calculations.epw import serialize_restart_type
 from aiida_epw.tools.band_analysis import extract_band_edges_from_epw_prep
+from aiida_epw.tools.staging import add_read_only_parent_epw_staging
 from aiida_epw.workflows.base import EpwBaseWorkChain
 
 
@@ -448,7 +449,9 @@ class MobilityWorkChain(ProtocolMixin, WorkChain):
             "code": self.inputs.epw_mobility.code,
             "structure": self.inputs.structure,
             "parent_folder_epw": self.inputs.parent_folder_epw,
-            "restart_type": serialize_restart_type("ephread_restart"),
+            # Interpolate from the coarse Wannier data of the parent and compute
+            # the e-ph matrix elements on the fine grids (``elph``).
+            "restart_type": serialize_restart_type("epwread"),
             "qfpoints_distance": self.ctx.interpolation_list.pop(0),
             "kfpoints_factor": self.inputs.kfpoints_factor,
             "parameters": orm.Dict(parameters),
@@ -518,6 +521,18 @@ class MobilityWorkChain(ProtocolMixin, WorkChain):
                 self.report("Warning: fermi_energy is not set. Disabled efermi_read.")
             params_dict["INPUTEPW"] = inputepw
             inputs["parameters"] = orm.Dict(params_dict)
+
+        # Link only the read-only coarse files of the parent, unless the user gave
+        # explicit staging lists in the settings.
+        settings = add_read_only_parent_epw_staging(
+            inputs["settings"].get_dict() if "settings" in inputs else {},
+            inputs["parameters"].get_dict().get("INPUTEPW", {}),
+            self.inputs.parent_folder_epw,
+            has_own_quadrupole="quadrupole_dir" in inputs
+            or "quadrupole_file" in inputs,
+        )
+        if settings:
+            inputs["settings"] = orm.Dict(settings)
 
         # Add metadata with call_link_label
         inputs["metadata"] = {"call_link_label": f"conv_{self.ctx.iteration:02d}"}
