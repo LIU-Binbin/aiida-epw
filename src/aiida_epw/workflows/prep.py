@@ -2,6 +2,8 @@
 
 import logging
 
+import numpy as np
+
 from aiida import orm
 from aiida.common import AttributeDict
 
@@ -18,12 +20,18 @@ from aiida_wannier90_workflows.workflows import (
     Wannier90BandsWorkChain,
     Wannier90OptimizeWorkChain,
 )
+from aiida_wannier90_workflows.workflows.base.wannier90 import Wannier90BaseWorkChain
 from aiida_wannier90_workflows.workflows.bands import (
     validate_inputs as validate_inputs_bands,
+)
+from aiida_wannier90_workflows.utils.workflows.plot.bands import (
+    get_workchain_fermi_energy,
 )
 from aiida_wannier90_workflows.utils.workflows.builder.setter import set_kpoints
 from aiida_wannier90_workflows.common.types import WannierProjectionType
 
+from aiida_epw.calculations.mrwf import MrwfCalculation
+from aiida_epw.tools.mrwf import analyze_mrwf_subspaces, build_mrwf_plan
 from aiida_epw.workflows.base import EpwBaseWorkChain
 
 try:
@@ -131,6 +139,23 @@ def has_manual_wannierization_inputs(w90_bands_inputs, manual_wannierization=Non
     return "projections" in parameters
 
 
+def validate_mrwf_inputs(inputs, _ctx=None):
+    """Validate the optional MRWF inputs."""
+    if "mrwf_code" not in inputs:
+        return None
+    missing = [
+        name for name in ("mrwf_project_path", "mrwf_wannier90") if name not in inputs
+    ]
+    if missing:
+        return "MRWF requires the inputs: " + ", ".join(missing)
+    if "w90_chk_to_ukk_script" not in inputs.get("epw_base", {}):
+        return (
+            "MRWF requires `epw_base.w90_chk_to_ukk_script`: the subspace gauge is "
+            "applied when the chk is converted to the ukk."
+        )
+    return None
+
+
 class EpwPrepWorkChain(ProtocolMixin, WorkChain):
     """Main work chain to start calculating properties using EPW.
 
@@ -189,6 +214,61 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
             ),
         )
         spec.input("bandplot", valid_type=orm.Int, default=lambda: orm.Int(0))
+        spec.input(
+            "mrwf_code",
+            valid_type=orm.AbstractCode,
+            required=False,
+            help=(
+                "Julia code that runs `Wannier.Tools.mrwf` (`epw.mrwf`). If given, "
+                "the Wannier functions are split into isolated subspaces (MRWF) and "
+                "EPW uses the `mrwf_target` frontier subspace."
+            ),
+        )
+        spec.input(
+            "mrwf_project_path",
+            valid_type=orm.Str,
+            required=False,
+            help="Julia project (on the computer of `mrwf_code`) with Wannier.jl.",
+        )
+        spec.input(
+            "mrwf_gap_threshold",
+            valid_type=orm.Float,
+            default=lambda: orm.Float(0.01),
+            help=(
+                "Minimum same-k-point gap in eV between consecutive Wannier-"
+                "interpolated bands that separates two MRWF manifolds."
+            ),
+        )
+        spec.input(
+            "mrwf_target",
+            valid_type=orm.Str,
+            default=lambda: orm.Str("cond"),
+            validator=lambda value, _: (
+                None
+                if value.value in ("cond", "val")
+                else "mrwf_target must be either 'cond' or 'val'"
+            ),
+            help="Frontier MRWF subspace passed to EPW: Cond1 ('cond') or Val1 ('val').",
+        )
+        spec.input(
+            "mrwf_frontier_groups",
+            valid_type=orm.Int,
+            default=lambda: orm.Int(1),
+            validator=lambda value, _: (
+                None if value.value >= 1 else "mrwf_frontier_groups must be >= 1"
+            ),
+            help=(
+                "Number of isolated manifolds on the `mrwf_target` side, counted "
+                "from the band gap outward, that form the frontier subspace "
+                "(e.g. 2: Cond1 = 5:5 and Cond2 = 6:8 give Cond1 = 5:8)."
+            ),
+        )
+        spec.input(
+            "mrwf_options",
+            valid_type=orm.Dict,
+            required=False,
+            help="Scheduler `metadata.options` of the `MrwfCalculation`.",
+        )
         if PhononBandsWorkChain is not None:
             spec.expose_inputs(
                 PhononBandsWorkChain,
@@ -243,6 +323,23 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
             },
         )
         spec.inputs["w90_bands"].validator = validate_inputs_bands
+        spec.expose_inputs(
+            Wannier90BaseWorkChain,
+            namespace="mrwf_wannier90",
+            exclude=(
+                "clean_workdir",
+                "wannier90.remote_input_folder",
+            ),
+            namespace_options={
+                "required": False,
+                "populate_defaults": False,
+                "help": (
+                    "Template inputs of the Wannier90 localization of the frontier "
+                    "Val1 and Cond1 subspaces of MRWF."
+                ),
+            },
+        )
+        spec.inputs.validator = validate_mrwf_inputs
         spec.expose_inputs(
             PhBaseWorkChain,
             namespace="ph_base",
@@ -304,12 +401,25 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
         spec.output("el_band_structure", valid_type=orm.BandsData, required=False)
         spec.output("ph_band_structure", valid_type=orm.BandsData, required=False)
         spec.output("phonon_bands", valid_type=orm.BandsData, required=False)
+        spec.output(
+            "mrwf_plan",
+            valid_type=orm.Dict,
+            required=False,
+            help="The MRWF subspaces found in the Wannier-interpolated bands.",
+        )
 
         spec.outline(
             cls.generate_reciprocal_points,
             if_(cls.should_run_wannier90)(
                 cls.run_wannier90,
                 cls.inspect_wannier90,
+            ),
+            if_(cls.should_run_mrwf)(
+                cls.analyze_mrwf,
+                cls.run_mrwf,
+                cls.inspect_mrwf,
+                cls.run_mrwf_wannier90,
+                cls.inspect_mrwf_wannier90,
             ),
             if_(cls.should_run_ph)(
                 cls.run_ph,
@@ -342,6 +452,21 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
             406,
             "ERROR_SUB_PROCESS_FAILED_EPW_BANDS",
             message="The `EpwBaseWorkChain` sub process failed",
+        )
+        spec.exit_code(
+            407,
+            "ERROR_SUB_PROCESS_FAILED_MRWF",
+            message="The Wannier.jl MRWF split calculation failed",
+        )
+        spec.exit_code(
+            408,
+            "ERROR_SUB_PROCESS_FAILED_MRWF_WANNIER90",
+            message="A Wannier90 localization of a frontier MRWF subspace failed",
+        )
+        spec.exit_code(
+            410,
+            "ERROR_MRWF_ANALYSIS",
+            message="The Wannier bands have no MRWF subspace of the requested size",
         )
 
     @classmethod
@@ -528,6 +653,17 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
         w90_bands_inputs = inputs.get("w90_bands", {})
         pseudo_family = inputs.pop("pseudo_family", None)
         manual_wannierization = kwargs.pop("manual_wannierization", None)
+        mrwf_inputs = {
+            key: kwargs.pop(key)
+            for key in (
+                "mrwf_project_path",
+                "mrwf_options",
+                "mrwf_target",
+                "mrwf_gap_threshold",
+                "mrwf_frontier_groups",
+            )
+            if key in kwargs
+        }
         manual_wannier_requested = has_manual_wannierization_inputs(
             w90_bands_inputs, manual_wannierization
         )
@@ -658,6 +794,9 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
 
         builder.w90_bands = w90_bands
 
+        if "mrwf" in codes:
+            cls._set_mrwf_builder_inputs(builder, codes["mrwf"], structure, mrwf_inputs)
+
         # Construction of builder for `PhBaseWorkChain`
         if bandplot:
             builder.pop("ph_base", None)
@@ -735,6 +874,34 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
             builder.pop("ph_bands", None)
 
         return builder
+
+    @staticmethod
+    def _set_mrwf_builder_inputs(builder, code, structure, mrwf_inputs):
+        """Set the MRWF inputs of ``builder``; the W90 inputs serve as template."""
+        if "mrwf_project_path" not in mrwf_inputs:
+            raise ValueError(
+                "mrwf_project_path is required when codes['mrwf'] is provided"
+            )
+        builder.mrwf_code = code
+        builder.mrwf_project_path = orm.Str(mrwf_inputs["mrwf_project_path"])
+        for key, node_class in (
+            ("mrwf_target", orm.Str),
+            ("mrwf_gap_threshold", orm.Float),
+            ("mrwf_frontier_groups", orm.Int),
+        ):
+            if key in mrwf_inputs:
+                builder[key] = node_class(mrwf_inputs[key])
+        if mrwf_inputs.get("mrwf_options"):
+            builder.mrwf_options = orm.Dict(mrwf_inputs["mrwf_options"])
+
+        # Reuse the Wannier90BaseWorkChain inputs of the full Wannier run as the
+        # template of the frontier runs. Runtime preparation replaces the
+        # manifold-dependent parameters and the remote input folder.
+        template = builder.w90_bands.wannier90._inputs(prune=True)
+        template["wannier90"]["structure"] = structure
+        for key, value in template.items():
+            if key != "clean_workdir":
+                builder.mrwf_wannier90[key] = value
 
     def generate_reciprocal_points(self):
         """Generate the qpoints and kpoints meshes for the `ph.x` and `pw.x` calculations."""
@@ -850,6 +1017,251 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
                 f"{self.ctx.w90_class_name}<{workchain.pk}> failed with exit status {workchain.exit_status}"
             )
             return self.exit_codes.ERROR_SUB_PROCESS_FAILED_WANNIER90
+
+    def should_run_mrwf(self):
+        """Return whether the optional Wannier.jl MRWF stage should run."""
+        if "mrwf_code" not in self.inputs:
+            return False
+        if "workchain_w90_bands" not in self.ctx and not (
+            "parent_folder_nscf" in self.inputs and "parent_folder_chk" in self.inputs
+        ):
+            self.report(
+                "Skipping MRWF because neither a fresh Wannier90 workchain nor "
+                "provenance-backed NSCF/chk restart folders are available"
+            )
+            return False
+        return True
+
+    def _get_w90_chk_folder_for_mrwf(self):
+        """Return the exact Wannier90 checkpoint folder that MRWF will split."""
+        if "workchain_w90_bands" in self.ctx:
+            return self._get_w90_chk_folder(self.ctx.workchain_w90_bands)
+        return self.inputs.parent_folder_chk
+
+    def _get_w90_bands_for_mrwf(self):
+        """Return interpolated bands from the calculation owning the split chk."""
+        folder = self._get_w90_chk_folder_for_mrwf()
+        calculation = folder.creator
+        if calculation is None:
+            raise ValueError(
+                f"Wannier90 chk RemoteData<{folder.pk}> has no creator provenance"
+            )
+        try:
+            bands = calculation.outputs.interpolated_bands
+        except AttributeError as exc:
+            raise ValueError(
+                f"Creator<{calculation.pk}> of Wannier90 chk RemoteData<{folder.pk}> "
+                "has no interpolated_bands output"
+            ) from exc
+        if not isinstance(bands, orm.BandsData):
+            raise TypeError(
+                f"Creator<{calculation.pk}> interpolated_bands is not BandsData"
+            )
+        return bands
+
+    def _get_mrwf_num_valence(self):
+        """Return occupied Wannier-band count from electron filling."""
+        if "workchain_w90_bands" in self.ctx:
+            parameters = (
+                self.ctx.workchain_w90_bands.outputs.nscf.output_parameters.get_dict()
+            )
+        else:
+            calculation = self.inputs.parent_folder_nscf.creator
+            if calculation is None:
+                raise ValueError(
+                    "NSCF restart folder has no creator provenance for electron count"
+                )
+            parameters = calculation.outputs.output_parameters.get_dict()
+
+        if parameters.get("lsda") or parameters.get("non_colinear_calculation"):
+            raise ValueError(
+                "Automatic MRWF occupied-band counting currently supports only "
+                "non-spin-polarized, spin-degenerate calculations"
+            )
+        number_of_electrons = float(parameters["number_of_electrons"])
+        occupied_original = int(round(number_of_electrons / 2.0))
+        if not np.isclose(number_of_electrons, 2 * occupied_original):
+            raise ValueError(
+                f"Cannot map {number_of_electrons} electrons to spin-degenerate bands"
+            )
+        exclude_bands = self._get_original_w90_parameters().get("exclude_bands", [])
+        excluded_occupied = sum(
+            int(index) <= occupied_original for index in exclude_bands
+        )
+        return occupied_original - excluded_occupied
+
+    def analyze_mrwf(self):
+        """Find the VB/CB frontier and every globally isolated submanifold."""
+        if "workchain_w90_bands" in self.ctx:
+            fermi_energy = get_workchain_fermi_energy(self.ctx.workchain_w90_bands)
+        else:
+            parameters = self.inputs.parent_folder_nscf.creator.outputs.output_parameters.get_dict()
+            fermi_energy = parameters["fermi_energy"]
+        bands = self._get_w90_bands_for_mrwf()
+        num_valence = self._get_mrwf_num_valence()
+        merge = {}
+        if self.inputs.mrwf_frontier_groups.value != 1:
+            side = "conduction" if self.inputs.mrwf_target == "cond" else "valence"
+            merge[f"{side}_groups"] = self.inputs.mrwf_frontier_groups.value
+        try:
+            # Same analysis without provenance, so that an impossible request ends
+            # with an exit code instead of an excepted calcfunction.
+            build_mrwf_plan(
+                bands.get_bands(),
+                fermi_energy,
+                self.inputs.mrwf_gap_threshold.value,
+                num_valence,
+                **merge,
+            )
+        except ValueError as exception:
+            self.report(f"MRWF analysis of BandsData<{bands.pk}> failed: {exception}")
+            return self.exit_codes.ERROR_MRWF_ANALYSIS
+        plan = analyze_mrwf_subspaces(
+            bands,
+            orm.Float(fermi_energy),
+            self.inputs.mrwf_gap_threshold,
+            orm.Int(num_valence),
+            **{key: orm.Int(value) for key, value in merge.items()},
+            metadata={"call_link_label": "analyze_mrwf_subspaces"},
+        )
+        self.ctx.mrwf_plan = plan
+        self.out("mrwf_plan", plan)
+        self.report(
+            "MRWF plan: "
+            + ", ".join(
+                f"{group['directory']}={group['indices'][0]}:{group['indices'][-1]}"
+                for group in plan["groups"]
+            )
+        )
+
+    def run_mrwf(self):
+        """Run the provenance-tracked Wannier.jl MRWF split CalcJob."""
+        inputs = {
+            "code": self.inputs.mrwf_code,
+            "parent_folder": self._get_w90_chk_folder_for_mrwf(),
+            "groups": orm.List(list=self.ctx.mrwf_plan["groups"]),
+            "project_path": self.inputs.mrwf_project_path,
+            "metadata": {"call_link_label": "mrwf"},
+        }
+        if "mrwf_options" in self.inputs:
+            inputs["metadata"]["options"] = self.inputs.mrwf_options.get_dict()
+        calculation = self.submit(MrwfCalculation, **inputs)
+        self.report(f"launching MrwfCalculation<{calculation.pk}>")
+        return ToContext(calculation_mrwf=calculation)
+
+    def inspect_mrwf(self):
+        """Verify the Wannier.jl MRWF calculation."""
+        calculation = self.ctx.calculation_mrwf
+        if not calculation.is_finished_ok:
+            self.report(
+                f"MrwfCalculation<{calculation.pk}> failed with exit status "
+                f"{calculation.exit_status}"
+            )
+            return self.exit_codes.ERROR_SUB_PROCESS_FAILED_MRWF
+
+    def _prepare_frontier_wannier90_inputs(self, label):
+        """Prepare an isolated-manifold MLWF run for ``val1`` or ``cond1``."""
+        inputs = AttributeDict(
+            self.exposed_inputs(
+                Wannier90BaseWorkChain,
+                namespace="mrwf_wannier90",
+            )
+        )
+        group = next(
+            group for group in self.ctx.mrwf_plan["groups"] if group["label"] == label
+        )
+        num_wann = len(group["indices"])
+
+        wannier90 = AttributeDict(inputs.wannier90)
+        wannier90.structure = self.inputs.structure
+        source_calculation = self._get_w90_chk_folder_for_mrwf().creator
+        wannier90.kpoints = source_calculation.inputs.kpoints
+        wannier90.bands_kpoints = self.inputs.w90_bands.bands_kpoints
+        parameters = wannier90.parameters.get_dict()
+        for key in list(parameters):
+            if key.startswith("dis_") or key in (
+                "auto_projections",
+                "guiding_centres",
+                "exclude_bands",
+            ):
+                parameters.pop(key)
+        parameters.update(
+            {
+                "num_bands": num_wann,
+                "num_wann": num_wann,
+                "mp_grid": source_calculation.inputs.parameters["mp_grid"],
+                "fermi_energy": self.ctx.mrwf_plan["frontier_energy"],
+                "bands_plot": True,
+                # EPW reads aiida.bvec from this folder (see get_builder_from_protocol).
+                "write_bvec": True,
+            }
+        )
+        wannier90.parameters = orm.Dict(dict=parameters)
+        wannier90.pop("projections", None)
+        wannier90.remote_input_folder = (
+            self.ctx.calculation_mrwf.outputs.remote_folders[label]
+        )
+        inputs.wannier90 = wannier90
+
+        if "shift_energy_windows" in inputs:
+            inputs.shift_energy_windows = orm.Bool(False)
+        if "auto_energy_windows" in inputs:
+            inputs.auto_energy_windows = orm.Bool(False)
+        inputs.settings = orm.Dict(
+            dict={
+                "remote_symlink_files": [
+                    "aiida_split.amn",
+                ]
+            }
+        )
+        inputs.metadata = {"call_link_label": f"mrwf_{label}"}
+        inputs.clean_workdir = orm.Bool(False)
+        return inputs
+
+    def run_mrwf_wannier90(self):
+        """Localize the frontier Val1 and Cond1 subspaces in parallel."""
+        context = {}
+        for label in ("val1", "cond1"):
+            inputs = self._prepare_frontier_wannier90_inputs(label)
+            workchain = self.submit(Wannier90BaseWorkChain, **inputs)
+            self.report(f"launching Wannier90BaseWorkChain<{workchain.pk}> for {label}")
+            context[f"workchain_mrwf_{label}"] = workchain
+        return ToContext(**context)
+
+    def inspect_mrwf_wannier90(self):
+        """Verify both frontier MLWF calculations."""
+        for label in ("val1", "cond1"):
+            workchain = self.ctx[f"workchain_mrwf_{label}"]
+            if not workchain.is_finished_ok:
+                self.report(
+                    f"MRWF {label} Wannier90BaseWorkChain<{workchain.pk}> failed "
+                    f"with exit status {workchain.exit_status}"
+                )
+                return self.exit_codes.ERROR_SUB_PROCESS_FAILED_MRWF_WANNIER90
+
+    def _get_original_w90_parameters(self):
+        """Return parameters of the normal Wannier90 calculation."""
+        folder = self._get_w90_chk_folder_for_mrwf()
+        return folder.creator.inputs.parameters.get_dict()
+
+    def _set_mrwf_epw_inputs(self, inputs):
+        """Point the coarse EPW inputs at the selected frontier MRWF subspace."""
+        target = f"{self.inputs.mrwf_target.value}1"
+        group = next(
+            group for group in self.ctx.mrwf_plan["groups"] if group["label"] == target
+        )
+        inputs.parent_folder_chk = self.ctx[
+            f"workchain_mrwf_{target}"
+        ].outputs.remote_folder
+        inputs.parent_folder_mrwf = self.ctx.calculation_mrwf.outputs.remote_folders[
+            target
+        ]
+        inputs.parent_folder_mrwf_source = self._get_w90_chk_folder_for_mrwf()
+        # The rectangular MRWF gauge keeps every band of the original Wannier90
+        # run as a row; EPW and the converter skip the bands below the subspace.
+        # The MRWF indices are one-based, so Cond1 = 5:8 skips bands 1:4.
+        inputs.mrwf_exclude_bands = orm.List(list(range(1, group["indices"][0])))
+        self.report(f"Using the MRWF {target} subspace for EPW")
 
     @staticmethod
     def _uses_optimized_w90_folder(w90_workchain):
@@ -1153,6 +1565,8 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
             or inputs.parent_folder_chk is None
         ):
             return self.exit_codes.ERROR_SUB_PROCESS_FAILED_EPW
+        if "calculation_mrwf" in self.ctx:
+            self._set_mrwf_epw_inputs(inputs)
 
         # Here we explicitly specify the coarse k/q grid so the EpwBaseWorkChain will not deduce it from the parent
         # folders. This EpwBaseWorkChain is only used for the transition from coarse Bloch representation to Wannier
