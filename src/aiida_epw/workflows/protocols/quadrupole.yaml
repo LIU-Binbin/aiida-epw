@@ -1,0 +1,18 @@
+default_inputs:
+  clean_workdir: False
+  # Highest order of the multipole expansion of `multipole.py`.
+  order: 5
+  ph_base:
+    ph:
+      parameters:
+        INPUTPH:
+          tr2_ph: 1.0e-18
+
+default_protocol: moderate
+protocols:
+  moderate:
+    description: 'Protocol to compute dynamical quadrupoles at normal precision at moderate computational cost.'
+  precise:
+    description: 'Protocol to compute dynamical quadrupoles at high precision at higher computational cost.'
+  fast:
+    description: 'Protocol to compute dynamical quadrupoles at low precision at minimal computational cost for testing purposes.'

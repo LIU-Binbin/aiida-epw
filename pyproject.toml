@@ -23,9 +23,11 @@ classifiers = [
 dependencies = [
     "aiida-core~=2.5",
     "aiida-quantumespresso~=4.10",
+    "aiida-shell",
     "aiida-wannier90>=2.2",
     "aiida_wannier90_workflows",
     "numpy",
+    "spglib",
 ]
 
 [project.urls]
@@ -51,6 +53,7 @@ Source = "https://github.com/aiidaplugins/aiida-epw"
 'epw.epw_prep' = 'aiida_epw.workflows.prep:EpwPrepWorkChain'
 'epw.supercon' = 'aiida_epw.workflows.supercon:SuperConWorkChain'
 'epw.mobility' = 'aiida_epw.workflows.mobility:MobilityWorkChain'
+'epw.quadrupole' = 'aiida_epw.workflows.quadrupole:QuadrupoleWorkChain'
 
 
 [project.optional-dependencies]
