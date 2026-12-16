@@ -79,6 +79,11 @@ def validate_inputs(  # pylint: disable=unused-argument,inconsistent-return-stat
     except exceptions.InputValidationError as exception:
         return str(exception)
 
+    try:
+        EpwCalculation.validate_mrwf_inputs(inputs)
+    except exceptions.InputValidationError as exception:
+        return str(exception)
+
     if "parent_folder_mrwf" in inputs and "w90_chk_to_ukk_script" not in inputs:
         return (
             "`parent_folder_mrwf` requires `w90_chk_to_ukk_script`: the MRWF gauge "
@@ -396,8 +401,10 @@ class EpwBaseWorkChain(ProtocolMixin, BaseRestartWorkChain):
                 )
 
         if "mrwf_exclude_bands" in self.inputs:
-            # The Wannier90 run of an MRWF subspace excludes no band, but EPW has
-            # to skip the bands below the subspace.
+            # The Wannier90 run of an MRWF subspace excludes no band. With
+            # `wannierize = .false.` EPW does not read `bands_skipped`: it takes
+            # the skipped bands from the ukk file (`--nbndskip`). The entry records
+            # which bands lie below the subspace.
             excluded = self.inputs.mrwf_exclude_bands.get_list()
             if excluded:
                 parameters["INPUTEPW"]["bands_skipped"] = (

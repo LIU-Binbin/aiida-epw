@@ -254,9 +254,9 @@ class EpwCalculation(NamelistsCalculation):
             required=False,
             valid_type=orm.List,
             help=(
-                "Leading band indices 1..N left out of the selected MRWF subspace; "
-                "written to `bands_skipped` and passed to the chk -> ukk converter "
-                "as `--nbndskip N`."
+                "Bands 1..N below the selected MRWF subspace, all occupied. The "
+                "chk -> ukk converter gets `--nbndskip N`, from which EPW counts "
+                "the electrons of the subspace; `bands_skipped` records the list."
             ),
         )
         spec.input(
@@ -575,6 +575,13 @@ class EpwCalculation(NamelistsCalculation):
             raise exceptions.InputValidationError(
                 "`parent_folder_mrwf` requires the `parent_folder_chk` of the "
                 "subspace's Wannier90 calculation."
+            )
+        if has_folder and "mrwf_exclude_bands" not in inputs:
+            # Without it the converter would get `--nbndskip 0` and EPW would put
+            # every electron into the subspace.
+            raise exceptions.InputValidationError(
+                "`parent_folder_mrwf` requires `mrwf_exclude_bands`, the bands "
+                "below the subspace (an empty list if it starts at band 1)."
             )
         if "mrwf_exclude_bands" in inputs:
             if not has_folder:

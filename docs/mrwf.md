@@ -37,7 +37,8 @@ of a finished one), the work chain:
    the subspace, `parent_folder_mrwf` (folder with `aiida_split.amn`),
    `parent_folder_mrwf_source` (the original Wannier90 folder, whose `aiida.mmn`
    is staged as `aiida.mrwf_source.mmn`) and `mrwf_exclude_bands`, the bands
-   below the subspace (`1..N`). EPW gets `bands_skipped = 1:N`.
+   below the subspace (`1..N`). The converter gets `--nbndskip N` and the EPW
+   input gets `bands_skipped = 1:N`.
 
 Exit codes: 407 (the `MrwfCalculation` failed), 408 (a Val1/Cond1 Wannier90
 run failed), 410 (no subspace of the requested size, e.g. more
@@ -63,6 +64,13 @@ run failed), 410 (no subspace of the requested size, e.g. more
   and the raw-basis overlaps, and write `aiida.mmn` in the form EPW reads (see
   below). The script is not part of this package.
 
+  `N` is the number of bands below the subspace, which are all occupied. The
+  converter must write it to `aiida.ukk` as the number of skipped bands (in
+  EPW 6.0 the second number of the first line): EPW subtracts these bands from
+  the number of electrons, so that a `Cond1` subspace holds none. With
+  `wannierize = .false.` EPW takes the skipped bands from `aiida.ukk` only and
+  does not read `bands_skipped`, which just records them in the input.
+
 ## Caveats
 
 - **Format of `aiida.mmn`.** EPW reads each overlap matrix element
@@ -74,9 +82,13 @@ run failed), 410 (no subspace of the requested size, e.g. more
   results.
 - Automatic counting of the occupied bands supports only non-spin-polarized,
   spin-degenerate calculations.
-- The MRWF indices count the Wannier bands of the original Wannier90 run, and
-  `mrwf_exclude_bands` (hence `bands_skipped` and `--nbndskip`) is derived from
-  them. If the original run used `exclude_bands`, check that this matches the
-  band layout the converter expects.
+- **The original Wannier90 run must not use `exclude_bands`.** The split gauge
+  has one row per band of that run, and the converter is not told which bands
+  of the NSCF calculation are missing. The MRWF indices also count the Wannier
+  bands of that run, and `mrwf_exclude_bands` (hence `--nbndskip`) takes them
+  as QE band indices: with excluded occupied bands EPW would count too many
+  electrons. Such inputs are rejected at submission. `aiida-wannier90-workflows`
+  excludes semicore states by default, so pass `exclude_semicore=False` to
+  `get_builder_from_protocol` for pseudopotentials that have them.
 - The tests of this package cover input generation and file staging only; they
   run neither Julia nor Wannier90 nor EPW.

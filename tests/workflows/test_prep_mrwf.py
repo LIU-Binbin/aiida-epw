@@ -209,6 +209,56 @@ def test_validate_mrwf_inputs(fixture_code, generate_structure, remove, match):
     assert match in validate_mrwf_inputs(inputs)
 
 
+def _w90_parameters(**parameters):
+    """Return the nested inputs of a Wannier90 calculation with ``parameters``."""
+    return {"wannier90": {"wannier90": {"parameters": orm.Dict(parameters)}}}
+
+
+def test_validate_mrwf_inputs_rejects_excluded_bands(fixture_code, generate_structure):
+    """The split gauge needs every QE band, so `exclude_bands` cannot be used."""
+    from aiida_epw.workflows.prep import validate_mrwf_inputs
+
+    inputs = _prep_inputs(
+        fixture_code, generate_structure, w90_bands=_w90_parameters(num_wann=13)
+    )
+    assert validate_mrwf_inputs(inputs) is None
+
+    inputs["w90_bands"] = _w90_parameters(num_wann=8, exclude_bands=[1, 2, 3, 4, 5])
+    message = validate_mrwf_inputs(inputs)
+    assert "without `exclude_bands`" in message
+    assert "5 bands" in message
+
+
+def test_validate_mrwf_inputs_checks_reused_wannier90_run(
+    fixture_code, generate_structure
+):
+    """With the Wannier90 step skipped, the creator of the chk folder counts."""
+    from aiida_epw.workflows.prep import validate_mrwf_inputs
+
+    def chk_folder(**parameters):
+        creator = SimpleNamespace(
+            inputs=SimpleNamespace(parameters=orm.Dict(parameters))
+        )
+        return SimpleNamespace(creator=creator)
+
+    inputs = _prep_inputs(
+        fixture_code,
+        generate_structure,
+        # Not run when both parent folders are given, hence not checked.
+        w90_bands=_w90_parameters(exclude_bands=[1]),
+        parent_folder_nscf=orm.RemoteData(),
+        parent_folder_chk=chk_folder(num_wann=8),
+    )
+    assert validate_mrwf_inputs(inputs) is None
+
+    inputs["parent_folder_chk"] = chk_folder(num_wann=8, exclude_bands=[1, 2])
+    assert "without `exclude_bands`" in validate_mrwf_inputs(inputs)
+
+    # A folder without provenance cannot be checked here.
+    inputs["parent_folder_chk"] = SimpleNamespace(creator=None)
+    assert validate_mrwf_inputs(inputs) is None
+
+
 def test_validate_mrwf_inputs_without_mrwf_code():
     """Without `mrwf_code` the MRWF inputs are not checked."""
     from aiida_epw.workflows.prep import validate_mrwf_inputs

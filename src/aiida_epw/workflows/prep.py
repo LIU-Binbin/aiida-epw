@@ -139,6 +139,27 @@ def has_manual_wannierization_inputs(w90_bands_inputs, manual_wannierization=Non
     return "projections" in parameters
 
 
+def get_mrwf_source_exclude_bands(inputs):
+    """Return ``exclude_bands`` of the Wannier90 run that the MRWF stage splits.
+
+    This is the run of ``w90_bands``, or the creator of ``parent_folder_chk``
+    when Wannier90 is skipped.
+    """
+    if "parent_folder_nscf" in inputs and "parent_folder_chk" in inputs:
+        creator = inputs["parent_folder_chk"].creator
+        parameters = getattr(getattr(creator, "inputs", None), "parameters", None)
+    else:
+        parameters = (
+            inputs.get("w90_bands", {})
+            .get("wannier90", {})
+            .get("wannier90", {})
+            .get("parameters", None)
+        )
+    if parameters is None:
+        return []
+    return list(parameters.get_dict().get("exclude_bands", None) or [])
+
+
 def validate_mrwf_inputs(inputs, _ctx=None):
     """Validate the optional MRWF inputs."""
     if "mrwf_code" not in inputs:
@@ -152,6 +173,16 @@ def validate_mrwf_inputs(inputs, _ctx=None):
         return (
             "MRWF requires `epw_base.w90_chk_to_ukk_script`: the subspace gauge is "
             "applied when the chk is converted to the ukk."
+        )
+    exclude_bands = get_mrwf_source_exclude_bands(inputs)
+    if exclude_bands:
+        # The split gauge has one row per band of the Wannier90 run, and the
+        # converter is not told which QE bands are missing; the bands below the
+        # subspace would also be counted without the excluded ones.
+        return (
+            "MRWF requires a Wannier90 run without `exclude_bands`, but "
+            f"{len(exclude_bands)} bands are excluded. Keep all bands, e.g. with "
+            "`exclude_semicore=False` in `get_builder_from_protocol`."
         )
     return None
 
@@ -1259,7 +1290,9 @@ class EpwPrepWorkChain(ProtocolMixin, WorkChain):
         inputs.parent_folder_mrwf_source = self._get_w90_chk_folder_for_mrwf()
         # The rectangular MRWF gauge keeps every band of the original Wannier90
         # run as a row; EPW and the converter skip the bands below the subspace.
-        # The MRWF indices are one-based, so Cond1 = 5:8 skips bands 1:4.
+        # The MRWF indices are one-based, so Cond1 = 5:8 skips bands 1:4. They
+        # are QE band indices because that run excludes no band (see
+        # `validate_mrwf_inputs`).
         inputs.mrwf_exclude_bands = orm.List(list(range(1, group["indices"][0])))
         self.report(f"Using the MRWF {target} subspace for EPW")
 

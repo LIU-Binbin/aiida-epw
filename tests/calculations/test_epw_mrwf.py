@@ -68,6 +68,7 @@ def test_mrwf_gauge_and_source_overlaps_are_staged(
         ("parent_folder_mrwf_source", {}, "provided together"),
         ("parent_folder_chk", {}, "requires the `parent_folder_chk`"),
         ("parent_folder_mrwf", {}, "provided together"),
+        ("mrwf_exclude_bands", {}, "requires `mrwf_exclude_bands`"),
         (None, {"mrwf_exclude_bands": [2, 3]}, "leading range"),
     ],
 )
@@ -164,6 +165,39 @@ def test_base_converts_chk_in_mrwf_gauge(
     inputepw = process.ctx.inputs.parameters.get_dict()["INPUTEPW"]
     assert inputepw["bands_skipped"] == "exclude_bands = 1:4"
     assert inputepw["nbndsub"] == 4
+
+
+def test_base_subspace_from_first_band_skips_nothing(
+    generate_workchain, fixture_code, fixture_localhost, generate_structure
+):
+    """An empty `mrwf_exclude_bands` is the explicit way to skip no band."""
+    process = generate_workchain(
+        "epw.base",
+        _base_inputs(
+            fixture_code,
+            fixture_localhost,
+            generate_structure,
+            mrwf_exclude_bands=orm.List([]),
+        ),
+    )
+
+    process.setup()
+
+    prepend_text = process.ctx.inputs.metadata["options"]["prepend_text"]
+    assert prepend_text.endswith(" --nbndskip 0")
+    inputepw = process.ctx.inputs.parameters.get_dict()["INPUTEPW"]
+    assert "bands_skipped" not in inputepw
+
+
+def test_base_requires_bands_below_mrwf_subspace(
+    generate_workchain, fixture_code, fixture_localhost, generate_structure
+):
+    """Leaving out `mrwf_exclude_bands` must not fall back to `--nbndskip 0`."""
+    inputs = _base_inputs(fixture_code, fixture_localhost, generate_structure)
+    inputs.pop("mrwf_exclude_bands")
+
+    with pytest.raises(ValueError, match="requires `mrwf_exclude_bands`"):
+        generate_workchain("epw.base", inputs)
 
 
 def test_base_requires_converter_for_mrwf(
